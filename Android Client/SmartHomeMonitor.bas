@@ -513,6 +513,7 @@ Private Sub MQTT_MessageArrived (Topic As String, Payload() As Byte)
 					StateManager.SaveSettings
 					RefreshActiveUI("MQ7LivingRoomCloyd")
 					MarkFreshSensorAfterMQTTRefresh("MQ7LivingRoomCloyd")
+					UpdateServiceClimateNotification
 					
 					Dim NotificationText As String
 					NotificationText = GetAirQuality((a(0)/10)) & ", at " & (a(0)/10) & " ppm"
@@ -541,6 +542,7 @@ Private Sub MQTT_MessageArrived (Topic As String, Payload() As Byte)
 					StateManager.SaveSettings
 					RefreshActiveUI("MQ7Basement")
 					MarkFreshSensorAfterMQTTRefresh("MQ7Basement")
+					UpdateServiceClimateNotification
 					
 					Dim NotificationText As String
 					NotificationText = GetAirQuality((a(0)/10)) & ", at " & (a(0)/10) & " ppm"
@@ -863,7 +865,11 @@ Private Sub GetServiceClimateExpandedText As String
 
 		Dim Living As String = GetExpandedClimateReading("TempHumidity", "TempHumidityReceivedAt", MaxAge)
 		Dim Basement As String = GetExpandedClimateReading("TempHumidityBasement", "TempHumidityBasementReceivedAt", MaxAge)
-		Return "Living Area: " & Living & CRLF & "Basement: " & Basement
+		Dim LivingCO As String = GetExpandedCOReading("AirQuality", "AirQualityReceivedAt")
+		Dim BasementCO As String = GetExpandedCOReading("AirQualityBasement", "AirQualityBasementReceivedAt")
+		'Separate the rooms while keeping the six data lines easy to scan.
+		Return "Living: " & Living & CRLF & "CO: " & LivingCO & CRLF & "────────────────────" & CRLF & _
+			"Basement: " & Basement & CRLF & "CO: " & BasementCO
 	Catch
 		Log("GetServiceClimateExpandedText: " & LastException)
 		Return "Service is running. Tap to open."
@@ -880,6 +886,45 @@ Private Sub GetExpandedClimateReading(PayloadKey As String, ReceivedKey As Strin
 
 	'Use the same sensor-provided classifications as the app's dashboard.
 	Return Reading & CRLF & GetPerception(Values(3)) & " | " & GetThermalComfortLabel(Values(4))
+End Sub
+
+Private Sub GetExpandedCOReading(PayloadKey As String, ReceivedKey As String) As String
+	'Use the same configurable MQ-7 stale limit as the existing sensor-warning logic.
+	Dim StaleMinutes As Double = 6
+	Dim Configured As String = StateManager.GetSetting("MQ7SensorNotRespondingTime")
+	If Configured <> "" And IsNumber(Configured) Then
+		Dim Minutes As Double = Configured
+		If Minutes > 0 Then StaleMinutes = Minutes
+	End If
+
+	Dim ReceivedText As String = StateManager.GetSetting(ReceivedKey)
+	If ReceivedText = "" Or IsNumber(ReceivedText) = False Then Return "waiting"
+	Dim AgeTicks As Long = DateTime.Now - ReceivedText
+	If AgeTicks < 0 Then Return "waiting"
+	If AgeTicks >= Round(StaleMinutes * DateTime.TicksPerMinute) Then Return "stale"
+
+	Dim Values() As String = Regex.Split("\|", StateManager.GetSetting(PayloadKey))
+	If Values.Length <> 3 Then Return "waiting"
+	If IsNumber(Values(0)) = False Then Return "waiting"
+	Dim Raw As Double = Values(0)
+	If Raw <= 0 Then Return "waiting"
+
+	'Preserve the existing /10 calibration and GetAirQuality classification.
+	Dim PPM As Double = Raw / 10
+	Dim Quality As String = GetAirQuality(PPM)
+	'Shorten only the notification wording. Preserve the existing CO classification.
+	Quality = Quality.Replace("Carbon monoxide level is ", "")
+	Select Case Quality
+		Case "perfect"
+			Quality = "Perfect"
+		Case "normal"
+			Quality = "Normal"
+		Case "high"
+			Quality = "High"
+		Case "ALARM very high"
+			Quality = "ALARM: Very high"
+	End Select
+	Return NumberFormat2(PPM, 1, 1, 1, False) & " ppm | " & Quality
 End Sub
 
 Private Sub UpdateServiceClimateNotification
