@@ -74,8 +74,8 @@ Version=14
 
 #Region  Project Attributes 
 	#ApplicationLabel: Smart Home Monitor
-	#VersionCode: 2089
-	#VersionName: 2.0.8.9
+	#VersionCode: 2090
+	#VersionName: 2.0.9.0
 	'SupportedOrientations possible values: unspecified, landscape or portrait.
 	#SupportedOrientations: portrait
 	#CanInstallToExternalStorage: False

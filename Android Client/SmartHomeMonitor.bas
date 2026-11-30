@@ -18,9 +18,20 @@ Sub Process_Globals
 	Private SensorFreshnessTimer As Timer
 	Private MQTTConnecting As Boolean
 	Private MQTTRefreshAfterWireGuardPending As Boolean
+	Private MQTTRefreshAwaitingSensorData As Boolean
+	Private MQTTRefreshRequestsSent As Boolean
+	Private MQTTRefreshStartedAt As Long
+	Private MQTTRefreshTempHumidReceived As Boolean
+	Private MQTTRefreshTempHumidBasementReceived As Boolean
+	Private MQTTRefreshMQ7LivingReceived As Boolean
+	Private MQTTRefreshMQ7BasementReceived As Boolean
+	Private MQTTRefreshResponseWindowMs As Long = 180000
+	Private MQTTRefreshStaleGraceMs As Long = 30000
 	Private MQTTRetryDelay As Int = 5000
 	Private Notification1 As Notification
 	Private ForegroundNotification As Notification
+	Private LastServiceClimateText As String
+	Private LastServiceClimateExpandedText As String
 	Public IsAirQualityNotificationOnGoing As Boolean
 	Public IsTempHumidityNotificationOnGoing As Boolean
 	Public IsAirQualityNotificationOnGoingBasement As Boolean
@@ -48,7 +59,9 @@ Sub Service_Create
 	'foreground notification. This gives the service its own stable notification
 	'ID and marks it as ongoing so its status-bar icon is not cleared.
 	Service.AutomaticForegroundMode = Service.AUTOMATIC_FOREGROUND_NEVER
-	ForegroundNotification = CreateServiceNotification
+	LastServiceClimateText = GetServiceClimateText
+	LastServiceClimateExpandedText = GetServiceClimateExpandedText
+	ForegroundNotification = CreateServiceNotification(LastServiceClimateText, LastServiceClimateExpandedText)
 
 	'Notification1 remains the helper object used to cancel sensor notifications.
 	Notification1.Initialize2(Notification1.IMPORTANCE_DEFAULT)
@@ -198,6 +211,7 @@ Private Sub RefreshMQTTAfterWireGuard
 
 	Log("WireGuard repair MQTT refresh intent received")
 	MQTTRefreshAfterWireGuardPending = True
+	BeginMQTTRefreshValidation
 	ReconnectMQTTForServerChange(MQTTServerIP)
 End Sub
 
@@ -213,18 +227,103 @@ Private Sub RequestFreshSensorReadingsAfterWireGuard
 		MQTT.Publish("MQ7Basement", bc.StringToBytes("Read voltage", "utf8"))
 
 		MQTTRefreshAfterWireGuardPending = False
-		Log("WireGuard repair MQTT fresh-reading requests sent")
+		MQTTRefreshRequestsSent = True
+		MQTTRefreshStartedAt = DateTime.Now
+		Log("WireGuard repair MQTT fresh-reading requests sent; waiting for fresh sensor data")
+	Catch
+		Log("RequestFreshSensorReadingsAfterWireGuard: " & LastException)
+	End Try
+End Sub
 
-		'Asynchronous acknowledgement to Tasker. This is intentionally fire-and-forget:
-		'no wait, no polling, and no dependency on the receiver finishing.
+Private Sub BeginMQTTRefreshValidation
+	MQTTRefreshAwaitingSensorData = True
+	MQTTRefreshRequestsSent = False
+	MQTTRefreshStartedAt = DateTime.Now
+	MQTTRefreshTempHumidReceived = False
+	MQTTRefreshTempHumidBasementReceived = False
+	MQTTRefreshMQ7LivingReceived = False
+	MQTTRefreshMQ7BasementReceived = False
+End Sub
+
+Private Sub MarkFreshSensorAfterMQTTRefresh(Topic As String)
+	'Always clear the matching stale-sensor notification immediately after a
+	'valid payload is received. This is independent of the refresh validation.
+	Select Case Topic
+		Case "TempHumid"
+			Notification1.Cancel(729)
+			IsOldTempHumidityNotificationOnGoing = False
+		Case "TempHumidBasement"
+			Notification1.Cancel(730)
+			IsOldTempHumidityNotificationOnGoingBasement = False
+		Case "MQ7LivingRoomCloyd"
+			Notification1.Cancel(731)
+			IsOldAirQualityNotificationOnGoing = False
+		Case "MQ7Basement"
+			Notification1.Cancel(732)
+			IsOldAirQualityNotificationOnGoingBasement = False
+	End Select
+
+	If MQTTRefreshAwaitingSensorData = False Or MQTTRefreshRequestsSent = False Then Return
+	If DateTime.Now - MQTTRefreshStartedAt > MQTTRefreshResponseWindowMs Then
+		MQTTRefreshAwaitingSensorData = False
+		MQTTRefreshRequestsSent = False
+		Log("WireGuard repair MQTT refresh validation expired before all sensor data arrived")
+		Return
+	End If
+
+	Select Case Topic
+		Case "TempHumid"
+			MQTTRefreshTempHumidReceived = True
+		Case "TempHumidBasement"
+			MQTTRefreshTempHumidBasementReceived = True
+		Case "MQ7LivingRoomCloyd"
+			MQTTRefreshMQ7LivingReceived = True
+		Case "MQ7Basement"
+			MQTTRefreshMQ7BasementReceived = True
+	End Select
+
+	If MQTTRefreshTempHumidReceived And MQTTRefreshTempHumidBasementReceived And MQTTRefreshMQ7LivingReceived And MQTTRefreshMQ7BasementReceived Then
+		MQTTRefreshAwaitingSensorData = False
+		MQTTRefreshRequestsSent = False
+		Log("WireGuard repair MQTT refresh confirmed: all fresh sensor data received")
+
+		'Asynchronous acknowledgement to Tasker. No wait, no polling, and no
+		'dependency on the receiver finishing.
 		Dim ConfirmIntent As Intent
 		ConfirmIntent.Initialize("cloyd.smart.home.monitor.MQTT_REFRESH_CONFIRMED", "")
 		Dim Phone As Phone
 		Phone.SendBroadcastIntent(ConfirmIntent)
-		Log("WireGuard repair MQTT refresh confirmation broadcast sent")
-	Catch
-		Log("RequestFreshSensorReadingsAfterWireGuard: " & LastException)
-	End Try
+	End If
+End Sub
+
+Private Sub ShouldDeferStaleDuringMQTTRefresh(Topic As String, AgeTicks As Long, StaleTicks As Long) As Boolean
+	If MQTTRefreshAwaitingSensorData = False Then Return False
+	If DateTime.Now - MQTTRefreshStartedAt > MQTTRefreshResponseWindowMs Then
+		MQTTRefreshAwaitingSensorData = False
+		MQTTRefreshRequestsSent = False
+		Return False
+	End If
+
+	Dim AlreadyFresh As Boolean
+	Select Case Topic
+		Case "TempHumid"
+			AlreadyFresh = MQTTRefreshTempHumidReceived
+		Case "TempHumidBasement"
+			AlreadyFresh = MQTTRefreshTempHumidBasementReceived
+		Case "MQ7LivingRoomCloyd"
+			AlreadyFresh = MQTTRefreshMQ7LivingReceived
+		Case "MQ7Basement"
+			AlreadyFresh = MQTTRefreshMQ7BasementReceived
+		Case Else
+			Return False
+	End Select
+
+	If AlreadyFresh Then Return False
+
+	'Only give a short grace period beyond the normal stale threshold. Because
+	'this is based on the original reading age, repeated network repairs cannot
+	'keep a genuinely dead sensor hidden indefinitely.
+	Return AgeTicks < (StaleTicks + MQTTRefreshStaleGraceMs)
 End Sub
 
 Public Sub ReconnectMQTTForServerChange(NewServerIP As String)
@@ -268,6 +367,7 @@ End Sub
 
 Private Sub SensorFreshnessTimer_Tick
 	RunSensorFreshnessChecks
+	UpdateServiceClimateNotification
 End Sub
 
 Private Sub RunSensorFreshnessChecks
@@ -337,11 +437,13 @@ Private Sub MQTT_MessageArrived (Topic As String, Payload() As Byte)
 					StateManager.SetSetting("TempHumidityReceivedAt", DateTime.Now)
 					StateManager.SaveSettings
 					RefreshActiveUI("TempHumid")
+					MarkFreshSensorAfterMQTTRefresh("TempHumid")
+					UpdateServiceClimateNotification
 									
 					' OK|81.46|58.50|4|1|83.43|65.54|18-07-21|22:22:48
 					If (a(3) > 3) Or (a(4) <> 0)  Then
 						Dim NotificationText As String
-						NotificationText = GetPerception(a(3))
+						NotificationText = FormatClimateValues(a(1), a(2)) & " | " & GetPerception(a(3)) & " | " & GetThermalComfortLabel(a(4))
 						' OK|81.46|58.50|4|1|83.43|65.54|18-07-21|22:22:48
 			
 						If IsTempHumidityNotificationOnGoing = False Then
@@ -404,6 +506,7 @@ Private Sub MQTT_MessageArrived (Topic As String, Payload() As Byte)
 					StateManager.SetSetting("AirQualityReceivedAt", DateTime.Now)
 					StateManager.SaveSettings
 					RefreshActiveUI("MQ7LivingRoomCloyd")
+					MarkFreshSensorAfterMQTTRefresh("MQ7LivingRoomCloyd")
 					
 					Dim NotificationText As String
 					NotificationText = GetAirQuality((a(0)/10)) & ", at " & (a(0)/10) & " ppm"
@@ -431,6 +534,7 @@ Private Sub MQTT_MessageArrived (Topic As String, Payload() As Byte)
 					StateManager.SetSetting("AirQualityBasementReceivedAt", DateTime.Now)
 					StateManager.SaveSettings
 					RefreshActiveUI("MQ7Basement")
+					MarkFreshSensorAfterMQTTRefresh("MQ7Basement")
 					
 					Dim NotificationText As String
 					NotificationText = GetAirQuality((a(0)/10)) & ", at " & (a(0)/10) & " ppm"
@@ -462,13 +566,15 @@ Private Sub MQTT_MessageArrived (Topic As String, Payload() As Byte)
 					StateManager.SetSetting("TempHumidityBasementReceivedAt", DateTime.Now)
 					StateManager.SaveSettings
 					RefreshActiveUI("TempHumidBasement")
+					MarkFreshSensorAfterMQTTRefresh("TempHumidBasement")
+					UpdateServiceClimateNotification
 					
 					' OK|81.46|58.50|4|1|83.43|65.54|18-07-21|22:22:48
 					' Added "(a(4) <> 2)" as Too Cold is normal in the basement.
 					' <-- removed 5/28/2019 --> Added "(a(4) <> 10)" as Cold and humid is normal in the basement.
 					If (a(3) > 3) Or ((a(4) <> 0) And (a(4) <> 2)) Then
 						Dim NotificationText As String
-						NotificationText = GetPerception(a(3))
+						NotificationText = FormatClimateValues(a(1), a(2)) & " | " & GetPerception(a(3)) & " | " & GetThermalComfortLabel(a(4))
 					
 						If IsTempHumidityNotificationOnGoingBasement = False Then
 								Notification1.Cancel(728)
@@ -562,6 +668,11 @@ Private Sub CheckSensorFreshness(ReceivedKey As String, NotificationId As Int, _
 
 	Dim StaleTicks As Long = Round(StaleMinutes * DateTime.TicksPerMinute)
 	Dim AgeMinutes As Int = AgeTicks / DateTime.TicksPerMinute
+
+	If ShouldDeferStaleDuringMQTTRefresh(Topic, AgeTicks, StaleTicks) Then
+		Notification1.Cancel(NotificationId)
+		Return False
+	End If
 
 	If AgeTicks >= StaleTicks Then
 		If NotificationOnGoing = False Then
@@ -677,7 +788,106 @@ Private Sub ChartLogDateFromFileName(FileName As String) As Long
 	End Try
 End Sub
 
-Private Sub CreateServiceNotification As Notification
+Private Sub FormatClimateValues(Temperature As String, Humidity As String) As String
+	If IsNumber(Temperature) = False Or IsNumber(Humidity) = False Then Return "Reading unavailable"
+	Return NumberFormat2(Temperature, 1, 1, 1, False) & Chr(176) & "F, " & _
+		NumberFormat2(Humidity, 1, 1, 1, False) & "%"
+End Sub
+
+Private Sub GetServiceClimateText As String
+	Try
+		'Use the same user-configurable DHT22 freshness threshold as the existing alerts.
+		Dim StaleMinutes As Double = 2.25
+		Dim Configured As String = StateManager.GetSetting("DHTSensorNotRespondingTime")
+		If Configured <> "" And IsNumber(Configured) Then
+			Dim Minutes As Double = Configured
+			If Minutes > 0 Then StaleMinutes = Minutes
+		End If
+		Dim MaxAge As Long = Round(StaleMinutes * DateTime.TicksPerMinute)
+
+		Dim Living As String = GetCurrentClimateReading("TempHumidity", "TempHumidityReceivedAt", MaxAge)
+		Dim Basement As String = GetCurrentClimateReading("TempHumidityBasement", "TempHumidityBasementReceivedAt", MaxAge)
+		If Living = "waiting" And Basement = "waiting" Then Return "Service is running. Waiting for readings."
+		Return "Living " & Living & " | Basement " & Basement
+	Catch
+		Log("GetServiceClimateText: " & LastException)
+		Return "Service is running. Tap to open."
+	End Try
+End Sub
+
+Private Sub GetCurrentClimateReading(PayloadKey As String, ReceivedKey As String, MaxAge As Long) As String
+	Dim ReceivedText As String = StateManager.GetSetting(ReceivedKey)
+	If ReceivedText = "" Or IsNumber(ReceivedText) = False Then Return "waiting"
+
+	Dim AgeTicks As Long = DateTime.Now - ReceivedText
+	If AgeTicks < 0 Then Return "waiting"
+	If AgeTicks >= MaxAge Then Return "stale"
+
+	Dim Status As String = StateManager.GetSetting(PayloadKey)
+	Dim Values() As String = Regex.Split("\|", Status)
+	If Values.Length <> 9 Or Values(0) <> "OK" Then Return "waiting"
+	If IsNumber(Values(1)) = False Or IsNumber(Values(2)) = False Then Return "waiting"
+	If Values(1) <= 0 Then Return "waiting"
+	Return FormatClimateValues(Values(1), Values(2))
+End Sub
+
+Private Sub GetThermalComfortLabel(ComfortCode As String) As String
+	'Preserve the dashboard's "Too cold" / "Cold and dry" wording.
+	Dim Description As String = GetComfort(ComfortCode).Replace("Home is ", "")
+	If Description.Length = 0 Then Return "Unknown"
+	Return Description.SubString2(0, 1).ToUpperCase & Description.SubString(1)
+End Sub
+
+Private Sub GetServiceClimateExpandedText As String
+	Try
+		'Keep the same configured DHT22 freshness limit as the compact service text.
+		Dim StaleMinutes As Double = 2.25
+		Dim Configured As String = StateManager.GetSetting("DHTSensorNotRespondingTime")
+		If Configured <> "" And IsNumber(Configured) Then
+			Dim Minutes As Double = Configured
+			If Minutes > 0 Then StaleMinutes = Minutes
+		End If
+		Dim MaxAge As Long = Round(StaleMinutes * DateTime.TicksPerMinute)
+
+		Dim Living As String = GetExpandedClimateReading("TempHumidity", "TempHumidityReceivedAt", MaxAge)
+		Dim Basement As String = GetExpandedClimateReading("TempHumidityBasement", "TempHumidityBasementReceivedAt", MaxAge)
+		Return "Living Area: " & Living & CRLF & "Basement: " & Basement
+	Catch
+		Log("GetServiceClimateExpandedText: " & LastException)
+		Return "Service is running. Tap to open."
+	End Try
+End Sub
+
+Private Sub GetExpandedClimateReading(PayloadKey As String, ReceivedKey As String, MaxAge As Long) As String
+	Dim Reading As String = GetCurrentClimateReading(PayloadKey, ReceivedKey, MaxAge)
+	If Reading = "waiting" Or Reading = "stale" Then Return Reading
+
+	Dim Values() As String = Regex.Split("\|", StateManager.GetSetting(PayloadKey))
+	If Values.Length <> 9 Then Return "waiting"
+	If IsNumber(Values(3)) = False Or IsNumber(Values(4)) = False Then Return Reading
+
+	'Use the same sensor-provided classifications as the app's dashboard.
+	Return Reading & CRLF & GetPerception(Values(3)) & " | " & GetThermalComfortLabel(Values(4))
+End Sub
+
+Private Sub UpdateServiceClimateNotification
+	Try
+		Dim NewContent As String = GetServiceClimateText
+		Dim NewExpanded As String = GetServiceClimateExpandedText
+		If NewContent = LastServiceClimateText And NewExpanded = LastServiceClimateExpandedText Then Return
+
+		'Notify with the SAME foreground service ID. Never cancel it or alter its channel.
+		ForegroundNotification = CreateServiceNotification(NewContent, NewExpanded)
+		ForegroundNotification.Notify(724)
+		LastServiceClimateText = NewContent
+		LastServiceClimateExpandedText = NewExpanded
+	Catch
+		'Notification presentation must not disrupt sensor processing or MQTT.
+		Log("UpdateServiceClimateNotification: " & LastException)
+	End Try
+End Sub
+
+Private Sub CreateServiceNotification(Content As String, ExpandedContent As String) As Notification
 	Dim p As Phone
 
 	If p.SdkVersion >= 21 Then
@@ -686,12 +896,18 @@ Private Sub CreateServiceNotification As Notification
 		nb.DefaultSound = False
 		nb.DefaultVibrate = False
 		nb.ContentTitle = "Smart Home Monitor"
-		nb.ContentText = "Service is running. Tap to open."
+		nb.ContentText = Content
 		nb.setActivity(Main)
 		nb.OnlyAlertOnce = True
 		nb.OnGoingEvent = True
 		nb.SmallIcon = "icon"
 		nb.Tag = "Smart Home Monitor service"
+
+		'Expanded view shows both rooms plus their independent comfort classifications.
+		Dim ServiceStyle As NotificationBigTextStyle
+		ServiceStyle.Initialize
+		ServiceStyle.BigText = ExpandedContent
+		nb.SetStyle(ServiceStyle)
 
 		If p.SdkVersion >= 26 Then
 			Dim ctxt As JavaObject
@@ -725,7 +941,7 @@ Private Sub CreateServiceNotification As Notification
 		n.Sound = False
 		n.AutoCancel = False
 		n.OnGoingEvent = True
-		n.SetInfo("Smart Home Monitor", "Service is running. Tap to open.", Main)
+		n.SetInfo("Smart Home Monitor", Content, Main)
 		Return n
 	End If
 End Sub
@@ -744,6 +960,13 @@ Private Sub CreateNotification(Title As String, Content As String, Icon As Strin
 		nb.OnlyAlertOnce = True
 		nb.SmallIcon = Icon
 		nb.Tag = ChannelName
+		If ChannelName = "Living area temperature" Or ChannelName = "Basement temperature" Then
+			'Only climate alerts need expandable text; other alerts stay unchanged.
+			Dim ClimateStyle As NotificationBigTextStyle
+			ClimateStyle.Initialize
+			ClimateStyle.BigText = Content
+			nb.SetStyle(ClimateStyle)
+		End If
 		If p.SdkVersion >= 26 Then
 			Dim ctxt As JavaObject
 			ctxt.InitializeContext
