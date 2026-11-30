@@ -478,6 +478,12 @@ Private Sub MQTT_MessageArrived (Topic As String, Payload() As Byte)
 										CreateNotification("* " & GetComfort(a(4)),NotificationText,"temp",Main,False,False,False,"Living area temperature").Notify(725)
 									End If
 									lngTicksTempHumid = DateTime.now
+							Else If FormatClimateValues(a(1), a(2)) <> FormatClimateValues(TempHumidityPrevious(1), TempHumidityPrevious(2)) Then
+								'Numbers changed but comfort classification did not. Refresh the existing alert silently.
+								Dim LivingClimateIcon As String = "temp"
+								If a(4) = 2 Or a(4) = 6 Then LivingClimateIcon = "tempcold"
+								If a(4) = 10 Then LivingClimateIcon = "tempcoldhumid"
+								CreateNotification(GetComfort(a(4)),NotificationText,LivingClimateIcon,Main,False,False,False,"Living area temperature").Notify(725)
 							End If
 						End If
 					Else
@@ -608,6 +614,12 @@ Private Sub MQTT_MessageArrived (Topic As String, Payload() As Byte)
 										CreateNotification("* " & GetComfort(a(4)).Replace("Home","Basement"),NotificationText,"tempbasement",Main,False,False,False,"Basement temperature").Notify(728)
 									End If
 									lngTicksTempHumidBasement = DateTime.now
+							Else If FormatClimateValues(a(1), a(2)) <> FormatClimateValues(TempHumidityBasementPrevious(1), TempHumidityBasementPrevious(2)) Then
+								'Numbers changed but comfort classification did not. Refresh the existing alert silently.
+								Dim BasementClimateIcon As String = "tempbasement"
+								If a(4) = 2 Or a(4) = 6 Then BasementClimateIcon = "tempcoldbasement"
+								If a(4) = 10 Then BasementClimateIcon = "tempcoldhumidbasement"
+								CreateNotification(GetComfort(a(4)).Replace("Home","Basement"),NotificationText,BasementClimateIcon,Main,False,False,False,"Basement temperature").Notify(728)
 							End If
 						End If
 					Else
