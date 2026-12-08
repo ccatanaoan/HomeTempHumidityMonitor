@@ -1251,7 +1251,7 @@ Private Sub ApplySafeYAxisRange(MinValue As Double, MaxValue As Double, _
 	End If
 
 	Dim Lower As Double = MinValue - Margin
-	Dim Upper As Double = MaxValue + Margin
+	Dim Upper As Double = MaxValue + Max(Margin, Span * 0.15)
 	If IsHumidity And Lower < 0 Then Lower = 0
 	If Upper <= Lower Then Upper = Lower + 2
 	LineChart.YaxisRange(Lower, Upper)
